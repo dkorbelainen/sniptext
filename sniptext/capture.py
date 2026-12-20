@@ -45,8 +45,15 @@ class ScreenCapture:
     def _detect_capture_tools(self) -> None:
         """Detect available screenshot tools."""
         if self.display_server == "wayland":
-            # Check for Wayland tools
-            if shutil.which("slurp") and shutil.which("grim"):
+            # GNOME and KDE do not offer the protocol grim needs; they bring their own tools.
+            desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+            if "GNOME" in desktop and shutil.which("gnome-screenshot"):
+                self.capture_method = "gnome-screenshot"
+                logger.debug("Using gnome-screenshot")
+            elif "KDE" in desktop and shutil.which("spectacle"):
+                self.capture_method = "spectacle"
+                logger.debug("Using spectacle")
+            elif shutil.which("slurp") and shutil.which("grim"):
                 self.capture_method = "slurp_grim"
                 logger.debug("Using slurp + grim for Wayland")
             elif shutil.which("grimshot"):
@@ -54,7 +61,8 @@ class ScreenCapture:
                 logger.debug("Using grimshot for Wayland")
             else:
                 raise RuntimeError(
-                    "No Wayland screenshot tool found. Please install slurp + grim or grimshot"
+                    "No Wayland screenshot tool found. Please install slurp + grim, "
+                    "gnome-screenshot on GNOME or spectacle on KDE"
                 )
         else:
             # Check for X11 tools
@@ -151,6 +159,23 @@ class ScreenCapture:
             elif self.capture_method == "grimshot":
                 result = subprocess.run(
                     ["grimshot", "save", "area", str(output_path)],
+                    capture_output=True,
+                    timeout=60,
+                )
+                return result.returncode == 0
+
+            elif self.capture_method == "gnome-screenshot":
+                result = subprocess.run(
+                    ["gnome-screenshot", "--area", f"--file={output_path}"],
+                    capture_output=True,
+                    timeout=60,
+                )
+                return result.returncode == 0
+
+            elif self.capture_method == "spectacle":
+                result = subprocess.run(
+                    ["spectacle", "--region", "--background", "--nonotify", "--output"]
+                    + [str(output_path)],
                     capture_output=True,
                     timeout=60,
                 )
