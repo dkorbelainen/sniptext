@@ -36,10 +36,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Create release with auto-generated notes
+      - name: Create release with the notes from packaging/release-notes.md
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: packaging/release-notes.md
 
   aur-publish:
     name: Publish to AUR
