@@ -39,6 +39,7 @@ jobs:
       - name: Create release with the notes from packaging/release-notes.md
         uses: softprops/action-gh-release@v2
         with:
+          name: SnipText ${{ github.ref_name }}
           body_path: packaging/release-notes.md
 
   aur-publish:
