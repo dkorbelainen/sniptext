@@ -48,8 +48,45 @@ def test_dot_of_a_letter_joins_its_line():
     assert len(cut_lines(page)) == 1
 
 
+def test_text_on_a_filled_box_is_kept():
+    page = bars(80, 400, [(10, 24)])
+    page[40:64, 20:220] = 200
+    for left in range(30, 200, 30):
+        page[45:59, left : left + 20] = 0
+    cuts = cut_lines(page)
+    assert len(cuts) == 2
+    assert cuts[1][0] <= 30 and cuts[1][2] >= 200
+
+
 def test_sliver_of_the_next_line_is_dropped():
     assert len(cut_lines(bars(40, 300, [(10, 25), (37, 40)]))) == 1
+
+
+def photo(page, top, bottom, left, right):
+    noise = np.random.default_rng(0).integers(0, 256, (bottom - top, right - left))
+    page[top:bottom, left:right] = noise
+    return page
+
+
+def test_picture_beside_the_text_does_not_join_its_lines():
+    rows = [(10, 24), (34, 48), (58, 72), (82, 96)]
+    page = np.full((110, 500), 255, dtype=np.uint8)
+    page[:, 130:] = bars(110, 370, rows)
+    cuts = cut_lines(photo(page, 5, 100, 5, 110))
+    assert len(cuts) == 4
+    assert all(left > 110 for left, *_ in cuts)
+
+
+def test_large_letters_are_not_a_picture():
+    page = np.full((200, 600), 255, dtype=np.uint8)
+    for left in range(100, 220, 40):
+        page[40:100, left : left + 34] = 0
+    page[130:144, 60:540:2] = 0
+    assert len(cut_lines(page)) == 2
+
+
+def test_picture_that_may_lie_under_the_text_is_kept():
+    assert cut_lines(photo(np.full((110, 500), 255, dtype=np.uint8), 5, 100, 5, 400))
 
 
 def test_normalized_line_is_the_same_on_either_theme():
@@ -78,6 +115,12 @@ def test_alphabet_has_no_duplicates():
         ("Рython", "Python"),
         ("RAMокалипсис", "RAMокалипсис"),
         ("COM", "COM"),
+        ("Neil Н. Buchanan", "Neil H. Buchanan"),
+        ("от A дo Я", "от A до Я"),
+        ("перспектив IT-отрасли", "перспектив IT-отрасли"),
+        ("файл A.txt", "файл A.txt"),
+        ("Dinё", "Dinë"),
+        ("сескендiрдi", "сескендірді"),
     ],
 )
 def test_lookalike_letters_take_the_alphabet_of_the_word(read, expected):
