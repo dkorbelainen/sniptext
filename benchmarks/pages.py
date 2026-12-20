@@ -25,7 +25,7 @@ from PIL import Image
 
 from benchmarks.synthetic import Sample
 
-_OUT = Path(__file__).resolve().parent / "data" / "pages"
+_DATA = Path(__file__).resolve().parent / "data"
 PER_PAGE = 12
 _VIEW_HEIGHT = 5000
 SCALES = (1.0, 1.25, 1.5, 2.0)
@@ -91,6 +91,51 @@ TEST_PAGES = (
 PAGES = tuple((url, lang, "pages_dev") for url, lang in DEV_PAGES) + tuple(
     (url, lang, "pages") for url, lang in TEST_PAGES
 )
+# The other languages of the recogniser: per language some sites to look at, others held out.
+_LANGUAGE_DEV = (
+    ("https://www.tagesschau.de/", "de"),
+    ("https://www.francetvinfo.fr/", "fr"),
+    ("https://elpais.com/", "es"),
+    ("https://www.ansa.it/", "it"),
+    ("https://g1.globo.com/", "pt"),
+    ("https://www.money.pl/", "pl"),
+    ("https://www.ceskenoviny.cz/", "cs"),
+    ("https://www.hurriyet.com.tr/", "tr"),
+    ("https://www.ukrinform.ua/", "uk"),
+    ("https://nashaniva.com/", "be"),
+    ("https://www.24chasa.bg/", "bg"),
+    ("https://www.politika.rs/sr", "sr"),
+    ("https://egemen.kz/", "kk"),
+)
+_LANGUAGE_TEST = (
+    ("https://de.wikipedia.org/wiki/Ladogasee", "de"),
+    ("https://www.heise.de/", "de"),
+    ("https://fr.wikipedia.org/wiki/Lac_Ladoga", "fr"),
+    ("https://www.developpez.com/", "fr"),
+    ("https://es.wikipedia.org/wiki/Lago_Ladoga", "es"),
+    ("https://www.xataka.com/", "es"),
+    ("https://it.wikipedia.org/wiki/Lago_Ladoga", "it"),
+    ("https://www.html.it/", "it"),
+    ("https://pt.wikipedia.org/wiki/Lago_Ladoga", "pt"),
+    ("https://www.rtp.pt/noticias/", "pt"),
+    ("https://pl.wikipedia.org/wiki/Ładoga", "pl"),
+    ("https://www.pap.pl/", "pl"),
+    ("https://cs.wikipedia.org/wiki/Ladožské_jezero", "cs"),
+    ("https://www.root.cz/", "cs"),
+    ("https://tr.wikipedia.org/wiki/Ladoga_Gölü", "tr"),
+    ("https://uk.wikipedia.org/wiki/Ладозьке_озеро", "uk"),
+    ("https://dou.ua/", "uk"),
+    ("https://be.wikipedia.org/wiki/Ладажскае_возера", "be"),
+    ("https://bg.wikipedia.org/wiki/Ладожко_езеро", "bg"),
+    ("https://www.mediapool.bg/", "bg"),
+    ("https://www.rts.rs/", "sr"),
+    ("https://kk.wikipedia.org/wiki/Ладога_көлі", "kk"),
+    ("https://www.inform.kz/", "kk"),
+)
+LANGUAGE_PAGES = tuple((url, lang, "languages_dev") for url, lang in _LANGUAGE_DEV) + tuple(
+    (url, lang, "languages") for url, lang in _LANGUAGE_TEST
+)
+SETS = {"pages": PAGES, "languages": LANGUAGE_PAGES}
 
 # Regions of a page with the words drawn in them, read from the live DOM.
 _REGIONS_JS = r"""
@@ -232,14 +277,17 @@ def capture(job: tuple) -> list[dict]:
                 viewport={"width": 1366, "height": _VIEW_HEIGHT},
                 device_scale_factor=scale,
                 color_scheme=theme,
-                locale="ru-RU" if lang == "ru" else "en-US",
+                locale="en-US" if lang == "en" else lang,
             ).new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+            response = page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+            if response is not None and response.status >= 400:
+                raise RuntimeError(f"answered {response.status}")
             page.wait_for_timeout(3000)
             regions = _visible_regions(page)
             shot = page.screenshot(animations="disabled", timeout=25_000)
-            if _visible_regions(page) != regions:
-                raise RuntimeError("the layout moved during the capture")
+            # A region that moved or changed around the shot may not match its picture.
+            after = _visible_regions(page)
+            regions = [region for region in regions if region in after]
         except Exception as e:
             print(f"[skipped] {url}: {str(e).splitlines()[0]}", file=sys.stderr)
             return []
@@ -273,13 +321,15 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--set", default="pages", choices=SETS)
     args = parser.parse_args()
-    crops = _OUT / "crops"
+    out = _DATA / args.set
+    crops = out / "crops"
     crops.mkdir(parents=True, exist_ok=True)
-    jobs = [(n, *page, crops, args.seed) for n, page in enumerate(PAGES)]
+    jobs = [(n, *page, crops, args.seed) for n, page in enumerate(SETS[args.set])]
     with ThreadPoolExecutor(args.workers) as pool:
         samples = [s for found in pool.map(capture, jobs) for s in found]
-    (_OUT / "manifest.json").write_text(json.dumps(samples, ensure_ascii=False, indent=1))
+    (out / "manifest.json").write_text(json.dumps(samples, ensure_ascii=False, indent=1))
     pages = len({s["source"] for s in samples})
     print(f"Captured {len(samples)} regions from {pages} pages")
 

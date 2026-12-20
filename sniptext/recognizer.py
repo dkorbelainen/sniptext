@@ -15,9 +15,18 @@ CHARS = (
     "".join(chr(c) for c in range(32, 127))
     + "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя"
     + _PUNCTUATION
+    # Other Latin and Cyrillic alphabets. New characters go to the end: a trained model
+    # knows a character by its place here.
+    + "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÑÒÓÔÕÖØÙÚÛÜÝßàáâãäåæçèéêëìíîïñòóôõöøùúûüýÿ"
+    + "ĄąĆćČčĎďĘęĚěĞğİıŁłŃńŇňŒœŘřŚśŞşŠšŤťŮůŸŹźŻżŽž¿¡ªº"
+    + "ІіЇїЄєҐґЎўЂђЈјЉљЊњЋћЏџӘәҒғҚқҢңӨөҰұҮүҺһ"
+    + "™†‹›²³′₴₸−¶"
 )
 BLANK = 0
 _RULE = 64
+_TILE = 12
+# Below this mean certainty of the characters a capture is better left to Tesseract.
+CONFIDENT = 0.95
 
 
 def normalize_line(gray: np.ndarray) -> np.ndarray:
@@ -30,29 +39,49 @@ def normalize_line(gray: np.ndarray) -> np.ndarray:
     return ink / max(float(np.percentile(ink, 99.5)), 8.0)
 
 
+def _written(best: np.ndarray) -> np.ndarray:
+    """The steps of a greedy CTC path that write a character: no repeats, no blanks."""
+    return np.flatnonzero((best != BLANK) & (best != np.concatenate(([BLANK], best[:-1]))))
+
+
 def decode(best: np.ndarray) -> str:
-    """Greedy CTC: merge repeats, drop blanks."""
-    keep = np.flatnonzero((best != BLANK) & (best != np.concatenate(([BLANK], best[:-1]))))
-    return "".join(CHARS[best[k] - 1] for k in keep)
+    return "".join(CHARS[best[k] - 1] for k in _written(best))
 
 
-_LATIN_TWINS = "ABCEHKMOPTXaceopxy"
-_CYRILLIC_TWINS = "АВСЕНКМОРТХасеорху"
+_LATIN_TWINS = "ABCEHKMOPTXaceopxyIiJjËëÏï"
+_CYRILLIC_TWINS = "АВСЕНКМОРТХасеорхуІіЈјЁёЇї"
 _TO_CYRILLIC = str.maketrans(_LATIN_TWINS, _CYRILLIC_TWINS)
 _TO_LATIN = str.maketrans(_CYRILLIC_TWINS, _LATIN_TWINS)
 
 
-def settle_script(word: str) -> str:
+def _scripts(text: str) -> tuple[bool, bool]:
+    """Whether *text* has letters that only Latin has, and letters that only Cyrillic has."""
+    latin = any(c.isalpha() and c < "\u0250" and c not in _LATIN_TWINS for c in text)
+    cyrillic = any("\u0400" <= c <= "\u052f" and c not in _CYRILLIC_TWINS for c in text)
+    return latin, cyrillic
+
+
+def settle_script(text: str) -> str:
     """Letters that look alike take the alphabet of the letters that do not.
 
     "MБ" with a Latin M becomes Cyrillic. A word with telling letters of both
-    alphabets, such as "RAMокалипсис", is left as it was read.
+    alphabets, such as "RAMокалипсис", is left as it was read. A word of look-alikes
+    only, such as "A", follows a text that is all Latin. In a Cyrillic text it does so
+    in lower case only: "IT" and "COM" are common there.
     """
-    latin = any(c.isascii() and c.isalpha() and c not in _LATIN_TWINS for c in word)
-    cyrillic = any("\u0400" <= c <= "\u04ff" and c not in _CYRILLIC_TWINS for c in word)
-    if latin == cyrillic:
-        return word
-    return word.translate(_TO_LATIN if latin else _TO_CYRILLIC)
+    whole = _scripts(text)
+
+    def settle(word: str) -> str:
+        latin, cyrillic = _scripts(word)
+        if not latin and not cyrillic:
+            latin, cyrillic = whole
+            if cyrillic and not word.islower():
+                return word
+        if latin == cyrillic:
+            return word
+        return word.translate(_TO_LATIN if latin else _TO_CYRILLIC)
+
+    return "".join(settle(word) for word in re.split(r"([\W\d_]+)", text))
 
 
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -75,6 +104,37 @@ def _ink(gray: np.ndarray) -> np.ndarray:
             around = gray[max(0, top - 16) : top + tile + 16, max(0, left - 16) : left + tile + 16]
             level = int(np.bincount(around.ravel(), minlength=256).argmax())
             out[top : top + tile, left : left + tile] = np.abs(part.astype(np.int16) - level) > 28
+    return out
+
+
+def _read_boxes(gray: np.ndarray, ink: np.ndarray) -> np.ndarray:
+    """Inside a filled box, such as inline code or a selected word, ink is what differs from
+    the fill. Measured against the page the whole box is ink, letters and all."""
+    boxes: list[list[int]] = []
+    growing: list[list[int]] = []
+    for y in range(ink.shape[0]):
+        runs = [run for run in _runs(ink[y]) if run[1] - run[0] > _RULE]
+        still = []
+        for left, right in runs:
+            # Rounded corners: the first rows of a box are a little shorter.
+            same = [b for b in growing if abs(b[0] - left) <= 12 and abs(b[2] - right) <= 12]
+            if same:
+                box = same[0]
+                box[0], box[2], box[3] = min(box[0], left), max(box[2], right), y + 1
+            else:
+                box = [left, y, right, y + 1]
+                boxes.append(box)
+            still.append(box)
+        growing = still
+    out = ink.copy()
+    for left, top, right, bottom in boxes:
+        if bottom - top < 10:
+            continue
+        part = gray[top:bottom, left:right].astype(np.int16)
+        fill = int(np.bincount(part.ravel(), minlength=256).argmax())
+        # A photograph has no fill.
+        if (np.abs(part - fill) <= 4).mean() > 0.45:
+            out[top:bottom, left:right] = np.abs(part - fill) > 28
     return out
 
 
@@ -114,9 +174,52 @@ def _split_touching(ink: np.ndarray, top: int, bottom: int) -> list[tuple[int, i
     return _split_touching(ink, top, cut) + _split_touching(ink, cut, bottom)
 
 
+def _drop_pictures(ink: np.ndarray) -> np.ndarray:
+    """Clear photos and covers that stand beside the text: they would join its lines.
+
+    A picture is a solid block of pixels that differ from the background; even large bold
+    letters have gaps between them. One that takes over half of the width may lie under the
+    text, so it stays.
+    """
+    height, width = ink.shape
+    rows, columns = height // _TILE, width // _TILE
+    if min(rows, columns) < 3:
+        return ink
+    tiles = ink[: rows * _TILE, : columns * _TILE].reshape(rows, _TILE, columns, _TILE)
+    todo = {(int(y), int(x)) for y, x in np.argwhere(tiles.mean(axis=(1, 3)) > 0.5)}
+    out = ink.copy()
+    while todo:
+        queue = [todo.pop()]
+        block = []
+        while queue:
+            y, x = queue.pop()
+            block.append((y, x))
+            near = {(y + dy, x + dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)} & todo
+            todo -= near
+            queue += near
+        ys, xs = zip(*block)
+        tall, wide = max(ys) - min(ys) + 1, max(xs) - min(xs) + 1
+        if min(tall, wide) < 3 or len(block) < 0.4 * tall * wide or wide * 2 > columns:
+            continue
+        top, bottom = max(0, (min(ys) - 1) * _TILE), (max(ys) + 2) * _TILE
+        left, right = min(xs) * _TILE, (max(xs) + 1) * _TILE
+        # The edge lies inside a tile: follow the ink to the gap before the text.
+        used = ink[top:bottom].any(axis=0)
+        while left > 0 and used[left - 1]:
+            left -= 1
+        while right < width and used[right]:
+            right += 1
+        inside = ink[min(ys) * _TILE : (max(ys) + 1) * _TILE, left:right]
+        filled = np.flatnonzero(inside.any(axis=0))
+        solid = inside.mean() > 0.5 and filled.size > 0.97 * (np.ptp(filled) + 1)
+        if solid and (right - left) * 2 <= width:
+            out[top:bottom, left:right] = False
+    return out
+
+
 def cut_lines(gray: np.ndarray) -> list[tuple[int, int, int, int]]:
     """(left, top, right, bottom) of each text line, top to bottom."""
-    ink = _drop_rules(_ink(gray))
+    ink = _drop_rules(_drop_pictures(_read_boxes(gray, _ink(gray))))
     bands = [(a, b) for a, b in _runs(ink.any(axis=1)) if b - a >= 2]
     if not bands:
         return []
@@ -171,16 +274,21 @@ class LineReader:
             str(model_path), options, providers=["CPUExecutionProvider"]
         )
 
-    def read_line(self, gray: np.ndarray) -> str:
+    def read_line(self, gray: np.ndarray) -> tuple[str, np.ndarray]:
+        """The text and how certain the network was of each character it wrote."""
         line = normalize_line(gray)
         width = -(-line.shape[1] // 16) * 16
         batch = np.zeros((1, 1, HEIGHT, width), dtype=np.float32)
         batch[0, 0, :, : line.shape[1]] = line
-        logits = self._session.run(None, {"line": batch})[0]
-        words = re.split(r"([\W\d_]+)", decode(logits[0].argmax(axis=-1)))
-        return " ".join("".join(settle_script(word) for word in words).split())
+        logits = self._session.run(None, {"line": batch})[0][0]
+        best = logits.argmax(axis=-1)
+        certainty = 1 / np.exp(logits - logits.max(axis=-1, keepdims=True)).sum(axis=-1)
+        return " ".join(settle_script(decode(best)).split()), certainty[_written(best)]
 
-    def read(self, image: Image.Image) -> str:
+    def read(self, image: Image.Image) -> tuple[str, float]:
+        """The text and the mean certainty of its characters, 0 when nothing was read."""
         gray = np.asarray(image.convert("L"))
-        texts = (self.read_line(gray[t:b, left:right]) for left, t, right, b in cut_lines(gray))
-        return "\n".join(text for text in texts if text)
+        lines = [self.read_line(gray[t:b, left:right]) for left, t, right, b in cut_lines(gray)]
+        certainty = np.concatenate([c for _, c in lines]) if lines else np.zeros(0)
+        text = "\n".join(text for text, _ in lines if text)
+        return text, float(certainty.mean()) if certainty.size else 0.0
