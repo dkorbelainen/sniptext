@@ -22,7 +22,7 @@ from sniptext.recognizer import BLANK, CHARS, HEIGHT, STRIDE, decode, normalize_
 from training.model import LineRecognizer
 
 ROOT = Path.home() / ".cache" / "sniptext-train"
-PAGES = Path(__file__).resolve().parents[1] / "benchmarks" / "data" / "pages" / "manifest.json"
+DATA = Path(__file__).resolve().parents[1] / "benchmarks" / "data"
 INDEX = {c: k + 1 for k, c in enumerate(CHARS)}
 
 
@@ -38,6 +38,8 @@ def augment(gray: np.ndarray, rng: np.random.Generator) -> np.ndarray:
         reach = (bottom - top) * (0.12 if rng.random() < 0.4 else 0.4)
         above, below, before, after = rng.uniform(0, reach, 4).round().astype(int)
         gray = gray[max(0, top - above) : bottom + below, max(0, left - before) : right + after]
+    if rng.random() < 0.12:
+        gray = _over_picture(gray, rng)
     if rng.random() < 0.55:
         return gray
     image = Image.fromarray(gray)
@@ -59,17 +61,44 @@ def augment(gray: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     return np.clip(values, 0, 255).astype(np.uint8)
 
 
+def _over_picture(gray: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """The same letters on an uneven background, as on a photo or a gradient."""
+    values = gray.astype(np.float32)
+    level = float(np.median(values))
+    darkest, lightest = float(values.min()), float(values.max())
+    letters = darkest if level - darkest > lightest - level else lightest
+    if abs(letters - level) < 60:
+        return gray
+    cover = np.clip((values - level) / (letters - level), 0, 1)
+    height, width = gray.shape
+    picture = np.zeros(gray.shape, dtype=np.float32)
+    for cell, strength in ((4 * height, 1.0), (height, 0.6), (height / 4, 0.3)):
+        grid = rng.random((int(height / cell) + 2, int(width / cell) + 2), dtype=np.float32)
+        layer = Image.fromarray(grid).resize((width, height), Image.BICUBIC)
+        picture += strength * np.asarray(layer)
+    picture = (picture - picture.min()) / max(float(np.ptp(picture)), 1e-3)
+    # The picture comes no closer to the letters than a reader could still tell apart.
+    background = level + (letters - level) * picture * rng.uniform(0.15, 0.65)
+    return (background * (1 - cover) + letters * cover).astype(np.uint8)
+
+
 class Lines(Dataset):
     """Batches of similar width, so little of a batch is padding."""
 
     def __init__(self, shards: list[Path], batch: int, seed: int = 0):
         known = set(CHARS)
-        self.items = [
-            item for shard in shards for item in pickle.loads(shard.read_bytes())
-            if item[1] and set(item[1]) <= known
-        ]  # fmt: skip
-        sizes = [Image.open(io.BytesIO(png)).size for png, _ in self.items]
-        ratio = np.array([w / h for w, h in sizes])
+        self.texts, ratio, ends, buffer = [], [], [0], bytearray()
+        for shard in shards:
+            for png, text in pickle.loads(shard.read_bytes()):
+                if text and set(text) <= known:
+                    width, height = Image.open(io.BytesIO(png)).size
+                    buffer += png
+                    ends.append(len(buffer))
+                    ratio.append(width / height)
+                    self.texts.append(text)
+        # One array, not a list of objects: the loader processes share it without copying.
+        self.pngs, self.ends = np.frombuffer(buffer, dtype=np.uint8), np.array(ends)
+        ratio = np.array(ratio)
         order = np.argsort(ratio * np.random.default_rng(seed).uniform(0.9, 1.1, len(ratio)))
         # A batch is bounded by its area, not its length: long lines would not fit in memory.
         self.area = batch * 400
@@ -87,7 +116,7 @@ class Lines(Dataset):
         rng = np.random.default_rng()
         lines, targets = [], []
         for i in self.batches[k]:
-            png, text = self.items[i]
+            png, text = self.pngs[self.ends[i] : self.ends[i + 1]].tobytes(), self.texts[i]
             line = normalize_line(augment(np.asarray(Image.open(io.BytesIO(png))), rng))
             if line.shape[1] // STRIDE <= len(text) + 2:
                 line = np.repeat(line, 2, axis=1)
@@ -113,7 +142,7 @@ def pad(lines: list[np.ndarray]) -> tuple[torch.Tensor, torch.Tensor]:
 
 def real_lines(split: str) -> list[tuple[np.ndarray, str, dict]]:
     out = []
-    for sample in json.loads(PAGES.read_text()):
+    for sample in json.loads((DATA / split.split("_")[0] / "manifest.json").read_text()):
         if sample["split"] == split:
             gray = np.asarray(Image.open(sample["path"]).convert("L"))
             for text, left, top, right, bottom in sample["lines"]:
@@ -158,7 +187,7 @@ def main() -> None:
     if args.resume:
         model.load_state_dict(torch.load(ROOT / f"{args.resume}.pt"))
     print(
-        f"{len(data.items)} lines, {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M weights",
+        f"{len(data.texts)} lines, {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M weights",
         flush=True,
     )
     optimizer = torch.optim.AdamW(model.parameters(), args.lr, weight_decay=1e-2)
@@ -166,8 +195,8 @@ def main() -> None:
         optimizer, args.lr, total_steps=args.steps, pct_start=0.08
     )
     loss_of = torch.nn.CTCLoss(blank=BLANK, zero_infinity=True)
-    real = real_lines("pages_dev")
-    step, start, running = 0, time.time(), []
+    real = {split: real_lines(split) for split in ("pages_dev", "languages_dev")}
+    step, start, running, best = 0, time.time(), [], 0.0
     while step < args.steps and time.time() - start < args.minutes * 60:
         for x, widths, targets, lengths in loader:
             model.train()
@@ -183,11 +212,21 @@ def main() -> None:
             running.append(loss.detach())
             step += 1
             if step % 500 == 0 or step == args.steps:
-                exact, error = score(read_lines(model, [g for g, _, _ in real]), real)
-                print(f"step {step} {time.time() - start:.0f}s loss {torch.stack(running).mean():.4f} "
-                      f"real dev lines: exact {exact:.3f} CER {error:.4f}", flush=True)  # fmt: skip
+                report = (
+                    f"step {step} {time.time() - start:.0f}s loss {torch.stack(running).mean():.4f}"
+                )
+                shares = []
+                for split, lines in real.items():
+                    exact, error = score(read_lines(model, [g for g, _, _ in lines]), lines)
+                    shares.append(exact)
+                    report += f" | {split}: exact {exact:.3f} CER {error:.4f}"
+                print(report, flush=True)
                 running = []
                 torch.save(model.state_dict(), ROOT / f"{args.name}.pt")
+                # The score jumps between reports while the learning rate is high.
+                if np.mean(shares) > best:
+                    best = float(np.mean(shares))
+                    torch.save(model.state_dict(), ROOT / f"{args.name}_best.pt")
             if step >= args.steps or time.time() - start > args.minutes * 60:
                 break
 

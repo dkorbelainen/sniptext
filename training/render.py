@@ -15,13 +15,18 @@ import io
 import pickle
 import random
 import re
+import sys
 import sysconfig
 import time
 import urllib.request
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from PIL import Image
+
+from sniptext.recognizer import settle_script
 
 ROOT = Path.home() / ".cache" / "sniptext-train"
 ROWS = 110
@@ -38,25 +43,49 @@ _ON_LIGHT = ("#1f2328", "#000000", "#333333", "#657b83", "#0550ae", "#cf222e", "
              "#116329", "#6e7781", "#8250df", "#953800", "#767676")  # fmt: skip
 _ON_DARK = ("#e6edf3", "#ffffff", "#d4d4d4", "#839496", "#79c0ff", "#ff7b72", "#a5d6ff",
             "#7ee787", "#8b949e", "#d2a8ff", "#ffa657", "#50fa7b", "#f1fa8c")  # fmt: skip
-# Families web pages commonly load, all with Cyrillic, from the Fontsource CDN.
+# Families web pages commonly load, from the Fontsource CDN: first those with Cyrillic.
 WEB = ("roboto", "open-sans", "inter", "montserrat", "pt-sans", "pt-serif", "fira-sans", "fira-code",
        "fira-mono", "source-sans-3", "source-serif-4", "source-code-pro", "ibm-plex-sans", "ibm-plex-mono",
        "ibm-plex-serif", "noto-sans", "noto-serif", "ubuntu", "ubuntu-mono", "rubik", "nunito", "raleway",
        "merriweather", "lora", "playfair-display", "roboto-condensed", "fira-sans-condensed", "roboto-slab",
        "roboto-mono", "jetbrains-mono", "manrope", "golos-text", "golos-ui", "exo-2", "oswald", "pt-mono",
-       "cousine", "arimo", "tinos", "commissioner", "onest", "geologica", "alegreya", "vollkorn")  # fmt: skip
+       "cousine", "arimo", "tinos", "commissioner", "onest", "geologica", "alegreya", "vollkorn",
+       "mulish", "libre-franklin", "bitter", "overpass", "eb-garamond", "nunito-sans", "jost", "spectral",
+       "geist", "geist-mono", "anonymous-pro")  # fmt: skip
+WEB_LATIN = ("lato", "poppins", "barlow", "work-sans", "dm-sans", "karla", "josefin-sans", "quicksand", "cabin",
+             "crimson-text", "crimson-pro", "arvo", "dosis", "hind", "titillium-web", "oxygen", "asap", "archivo",
+             "public-sans", "plus-jakarta-sans", "space-grotesk", "outfit", "figtree", "lexend", "urbanist", "sora",
+             "red-hat-display", "space-mono", "inconsolata", "libre-baskerville", "zilla-slab", "heebo",
+             "be-vietnam-pro", "albert-sans", "signika", "prompt", "kanit", "cardo", "domine",
+             "frank-ruhl-libre", "instrument-sans", "hanken-grotesk", "atkinson-hyperlegible",
+             "league-spartan")  # fmt: skip
+# Sentence collections of the Leipzig corpora; downloads.wortschatz-leipzig.de/corpora/<name>.tar.gz
+CORPORA = {
+    "en": ("eng_news_2020_300K",),
+    "ru": ("rus_news_2020_300K",),
+    "latin": ("deu_news_2020_300K", "fra_news_2020_300K", "spa_news_2020_300K", "ita_news_2020_300K",
+              "por_news_2020_300K", "pol_news_2020_300K", "ces_news_2020_300K", "tur_news_2020_300K"),
+    "cyrillic": ("ukr_news_2020_300K", "bel_news_2020_100K", "bul_news_2020_300K",
+                 "srp_wikipedia_2021_100K", "kaz_newscrawl_2016_100K"),
+}  # fmt: skip
 _RANGES = {
-    "latin": "U+0000-00FF,U+2000-22FF,U+20AC",
+    "latin": "U+0000-00FF,U+0131,U+0152-0153,U+2000-22FF,U+20AC",
+    "latin-ext": "U+0100-0130,U+0132-0151,U+0154-024F",
     "cyrillic": "U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116",
+    "cyrillic-ext": "U+0460-048F,U+0492-04AF,U+04B2-052F",
 }
+_CYRILLIC = re.compile("[\u0400-\u052f]")
 _TOKEN = re.compile(r"\s+|\w+|[^\w\s]+")
 _CODE_CHARS = "{}[]()<>|\\/@#$%^&*_-+=~`:;\"'.,!?0123456789lI1O0oabcdefxyzABCDEFXYZ"
 
 
-def load_texts() -> dict:
+def load_texts(shard: int = 0) -> dict:
     def sentences(name: str) -> list[str]:
         raw = (ROOT / "text" / f"x_{name}" / name / f"{name}-sentences.txt").read_text("utf-8")
-        return [line.split("\t", 1)[1] for line in raw.splitlines()]
+        lines = raw.strip().split("\n")
+        # Every shard takes other sentences: all of them in each process would not fit in memory.
+        step = max(1, len(lines) // 50_000)
+        return [line.split("\t", 1)[1] for line in lines[shard % step :: step]]
 
     code = []
     for path in sorted(Path(sysconfig.get_path("stdlib")).glob("*.py")):
@@ -64,14 +93,14 @@ def load_texts() -> dict:
             if 3 <= len(line.strip()) <= 110:
                 code.append(line.strip())
     return {
-        "en": sentences("eng_news_2020_300K"),
-        "ru": sentences("rus_news_2020_300K"),
+        # A list per language: each is drawn as often as the others, whatever its size.
+        **{group: [sentences(name) for name in names] for group, names in CORPORA.items()},
         "code": code,
     }
 
 
 def fetch_fonts() -> list[str]:
-    """Download the web fonts once; returns the families that have every file."""
+    """Download the web fonts once; returns the families that have their main alphabets."""
     folder = ROOT / "fonts"
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -86,11 +115,13 @@ def fetch_fonts() -> list[str]:
                     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
                     path.write_bytes(urllib.request.urlopen(request, timeout=20).read())
                 except OSError:
-                    return None
+                    # Chrome takes the letters of a missing alphabet from a system font.
+                    if subset == "latin" or (subset == "cyrillic" and family in WEB):
+                        return None
         return family
 
-    with ThreadPoolExecutor(8) as pool:
-        return [family for family in pool.map(fetch, WEB) if family]
+    with ThreadPoolExecutor(16) as pool:
+        return [family for family in pool.map(fetch, WEB + WEB_LATIN) if family]
 
 
 def _font_faces(families: list[str]) -> str:
@@ -98,9 +129,12 @@ def _font_faces(families: list[str]) -> str:
     for family in families:
         for subset, codes in _RANGES.items():
             for weight in (400, 700):
-                data = (ROOT / "fonts" / f"{family}-{subset}-{weight}.woff2").read_bytes()
+                path = ROOT / "fonts" / f"{family}-{subset}-{weight}.woff2"
+                if not path.exists():
+                    continue
+                data = base64.b64encode(path.read_bytes()).decode()
                 out.append(f"@font-face{{font-family:'web {family}';font-weight:{weight};unicode-range:{codes};"
-                           f"src:url(data:font/woff2;base64,{base64.b64encode(data).decode()})}}")  # fmt: skip
+                           f"src:url(data:font/woff2;base64,{data})}}")  # fmt: skip
     return "".join(out)
 
 
@@ -130,6 +164,8 @@ def _made_up(rng: random.Random) -> str:
         lambda: f"{word().upper()}_{word().upper()}",
         lambda: f"{word()}@{word()}.com",
         lambda: f"№ {number}",
+        lambda: " ".join(word(1, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") for _ in range(rng.randint(2, 7))),
+        lambda: f"{word()}{rng.choice(('()', '[]', ' 2', ''))} {rng.choice('→→→←×')} {rng.choice((word(), number, '{' + word() + '}'))}",
         lambda: word(6, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") + str(number),
     )  # fmt: skip
     return " ".join(rng.choice(kinds)() for _ in range(rng.randint(1, 4)))
@@ -185,21 +221,48 @@ def sample_text(texts: dict, rng: random.Random) -> tuple[str, str]:
     return (_typeset(text, rng) if rng.random() < 0.12 else text), kind
 
 
+def _prose(texts: dict, group: str, rng: random.Random) -> str:
+    text = _cut(rng.choice(rng.choice(texts[group])), rng)
+    # Some sources type a Latin "i" inside Cyrillic words: the same picture, another label.
+    return settle_script(text) if group == "cyrillic" else text
+
+
 def _plain_text(texts: dict, rng: random.Random) -> tuple[str, str]:
     """Mixed lines put Latin names next to Russian words."""
     roll = rng.random()
-    if roll < 0.28:
-        return _cut(rng.choice(texts["en"]), rng), "prose"
-    if roll < 0.60:
-        return _cut(rng.choice(texts["ru"]), rng), "prose"
-    if roll < 0.78:
+    for share, group in ((0.20, "en"), (0.42, "ru"), (0.60, "latin"), (0.73, "cyrillic")):
+        if roll < share:
+            return _prose(texts, group, rng), "prose"
+    if roll < 0.85:
         return rng.choice(texts["code"]), "code"
-    if roll < 0.90:
+    if roll < 0.92:
         return _made_up(rng), rng.choice(("prose", "code"))
-    ru, en = _cut(rng.choice(texts["ru"]), rng).split(), _cut(rng.choice(texts["en"]), rng).split()
+    ru, en = _prose(texts, "ru", rng).split(), _prose(texts, "en", rng).split()
     extra = rng.choice((en, rng.choice(texts["code"]).split(), _made_up(rng).split()))[:4]
     at = rng.randint(0, len(ru))
     return " ".join(ru[:at] + extra + ru[at:]), rng.choice(("prose", "prose", "code"))
+
+
+_ICONS = (
+    "M5 0L10 10H0z",
+    "M0 0H10L5 10z",
+    "M5 0A5 5 0 1 0 5 10A5 5 0 1 0 5 0z",
+    "M5 0L6.5 3.5 10 4 7.3 6.4 8.1 10 5 8 1.9 10 2.7 6.4 0 4 3.5 3.5z",
+    "M5 9.5L0.5 4.5A2.5 2.5 0 0 1 5 1.8A2.5 2.5 0 0 1 9.5 4.5z",
+    "M0 0H10V2H0zM0 4H10V6H0zM0 8H10V10H0z",
+    "M0 1H4L5 2.5H10V9H0z",
+    "M2 0H8V10L5 7.5 2 10z",
+)
+
+
+def _icon(rng: random.Random) -> str:
+    """A picture in the line. The label has nothing for it: the model must not read it."""
+    size = rng.uniform(0.55, 1.05)
+    return (
+        f'<svg viewBox="0 0 10 10" style="height:{size:.2f}em;width:{size:.2f}em;margin:0 '
+        f'{rng.uniform(0.15, 0.5):.2f}em;vertical-align:{rng.uniform(-0.15, 0.1):.2f}em">'
+        f'<path d="{rng.choice(_ICONS)}" fill="{rng.choice(("currentColor", "#828282", "#e36209"))}"/></svg>'
+    )
 
 
 def _row(text: str, kind: str, web: list[str], rng: random.Random) -> str:
@@ -209,8 +272,9 @@ def _row(text: str, kind: str, web: list[str], rng: random.Random) -> str:
     family = rng.choice(MONO if kind == "code" else SANS if rng.random() < 0.75 else SERIF)
     if web and rng.random() < 0.5:
         fitting = [
-            f for f in web if ("mono" in f or "code" in f or f == "cousine") == (kind == "code")
-        ]
+            f for f in web if ("mono" in f or "code" in f or f in ("cousine", "inconsolata")) == (kind == "code")
+            and (f in WEB or not _CYRILLIC.search(text))
+        ]  # fmt: skip
         family = f"web {rng.choice(fitting or web)}"
     elif rng.random() < 0.1:
         family = rng.choice(SANS + SERIF + MONO)
@@ -223,6 +287,8 @@ def _row(text: str, kind: str, web: list[str], rng: random.Random) -> str:
         )
     else:
         body = html.escape(text)
+    if rng.random() < 0.08:
+        body = _icon(rng) + body if rng.random() < 0.7 else body + _icon(rng)
     underline = "text-decoration:underline;" if rng.random() < 0.12 else ""
     style = (
         f"{underline}font:{rng.choice(('normal',) * 9 + ('italic',))} {rng.choice((400,) * 6 + (300, 500, 600, 700))} "
@@ -239,7 +305,7 @@ def make_shard(job: tuple) -> int:
 
     shard, seed, deadline, families = job
     rng = random.Random(f"{seed}:{shard}")
-    texts = load_texts()
+    texts = load_texts(shard)
     count = 0
     with sync_playwright() as p:
         browser = p.chromium.launch(channel="chrome")
@@ -247,7 +313,7 @@ def make_shard(job: tuple) -> int:
         while time.time() < deadline:
             scale = rng.choice((1.0, 1.0, 1.25, 1.5, 2.0))
             rows = [sample_text(texts, rng) for _ in range(ROWS)]
-            web = rng.sample(families, min(8, len(families)))
+            web = rng.sample(families, min(12, len(families)))
             body = "".join(_row(text, kind, web, rng) for text, kind in rows)
             context = browser.new_context(
                 viewport={"width": 1500, "height": ROWS * 42}, device_scale_factor=scale
