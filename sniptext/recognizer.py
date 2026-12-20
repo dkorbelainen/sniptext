@@ -142,12 +142,14 @@ def _drop_rules(ink: np.ndarray) -> np.ndarray:
     """Remove table rules, frames and underlines: straight runs longer than any dash."""
     out = ink.copy()
     ends: dict[int, list[int]] = {}
+    corners = []
     for y in range(ink.shape[0]):
         for start, end in _runs(ink[y]):
             if end - start > _RULE:
                 out[y, start:end] = False
                 for x in (start, end):
                     ends.setdefault(x // 8, []).append(y)
+                    corners.append((y, x))
     # The sides of a frame start where its top ends; rounded corners reach a few pixels out.
     for x, rows in ends.items():
         top, bottom = min(rows), max(rows) + 1
@@ -155,6 +157,9 @@ def _drop_rules(ink: np.ndarray) -> np.ndarray:
             left = max(0, x * 8 - 8)
             side = ink[top:bottom, left : x * 8 + 16].mean(axis=0) > 0.75
             out[top:bottom, left + np.flatnonzero(side)] = False
+    # Rounded corners and the stubs between double rules are left; together they look like a line.
+    for y, x in corners:
+        out[max(0, y - 5) : y + 6, max(0, x - 5) : x + 6] = False
     out[:, ink.all(axis=0)] = False
     return out
 
@@ -214,6 +219,64 @@ def _drop_pictures(ink: np.ndarray) -> np.ndarray:
         solid = inside.mean() > 0.5 and filled.size > 0.97 * (np.ptp(filled) + 1)
         if solid and (right - left) * 2 <= width:
             out[top:bottom, left:right] = False
+    return out
+
+
+def _column_rules(cell: np.ndarray) -> list[tuple[int, int, int]]:
+    """(left, right, level to paint with) of the thin columns of one level in a row of cells."""
+    middle = cell[cell.shape[0] // 2].astype(np.int16)
+    steady = (np.abs(cell - middle) <= 6).mean(axis=0) >= 0.9
+    breaks = np.flatnonzero(~steady[1:] | ~steady[:-1] | (np.abs(np.diff(middle)) > 4)) + 1
+    starts = [0, *breaks.tolist()]
+    parts = [(a, b) for a, b in zip(starts, [*starts[1:], cell.shape[1]]) if steady[a]]
+    out = []
+    for k, (left, right) in enumerate(parts):
+        if right - left > 6:
+            continue
+        # The background is the widest part on each side; text may leave one side without any.
+        before = [(min(b - a, 14), a) for a, b in parts[max(0, k - 4) : k] if b > left - 14]
+        after = [(min(b - a, 14), a) for a, b in parts[k + 1 : k + 5] if a < right + 14]
+        levels = [
+            int(middle[max(side)[1]]) for side in (before, after) if side and max(side)[0] > 1
+        ]
+        gaps = [int(middle[left]) - level for level in levels]
+        # Between two backgrounds lies the soft edge of a panel, not a rule.
+        if gaps and (min(gaps) > 6 or max(gaps) < -6):
+            out.append((left, right, levels[0]))
+    return out
+
+
+def drop_columns(gray: np.ndarray) -> np.ndarray:
+    """Paint over the vertical rules of a table: they read as "|" and join its rows.
+
+    A column rule runs without a gap from one horizontal rule to the next or to the edge of
+    the capture. A letter does so only where the capture cuts through the text.
+    """
+    ink = _ink(gray)
+    height = gray.shape[0]
+    wide = np.flatnonzero(ink.sum(axis=1) > _RULE).tolist()
+    rules = [y for y in wide if max(end - start for start, end in _runs(ink[y])) > _RULE]
+    rules = [-1, *rules, height]
+    out = gray.copy()
+    for k, (top, bottom) in enumerate(zip(rules, rules[1:])):
+        if bottom - top <= 16:
+            continue
+        found = _column_rules(gray[top + 1 : bottom])
+        if top == -1 or bottom == height:
+            rest = ink[top + 1 : bottom].copy()
+            for left, right, _ in found:
+                rest[:, max(0, left - 1) : right + 1] = False
+            if rest.any(axis=1).mean() > 0.9:
+                continue
+        # Between double rules the column goes on.
+        first, last = k, k + 1
+        while first > 0 and rules[first] - rules[first - 1] <= 16:
+            first -= 1
+        while last < len(rules) - 1 and rules[last + 1] - rules[last] <= 16:
+            last += 1
+        for left, right, level in found:
+            for above, below in zip(rules[first:last], rules[first + 1 : last + 1]):
+                out[above + 1 : below, left:right] = level
     return out
 
 
@@ -287,7 +350,7 @@ class LineReader:
 
     def read(self, image: Image.Image) -> tuple[str, float]:
         """The text and the mean certainty of its characters, 0 when nothing was read."""
-        gray = np.asarray(image.convert("L"))
+        gray = drop_columns(np.asarray(image.convert("L")))
         lines = [self.read_line(gray[t:b, left:right]) for left, t, right, b in cut_lines(gray)]
         certainty = np.concatenate([c for _, c in lines]) if lines else np.zeros(0)
         text = "\n".join(text for text, _ in lines if text)

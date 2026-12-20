@@ -1,7 +1,7 @@
 # Maintainer: Daniel Korbelainen <officialpand@gmail.com>
 # pkgver and sha256sums are set by CI (.github/workflows/release.yml) from the git tag.
 pkgname=sniptext
-pkgver=0.6.0
+pkgver=0.6.1
 pkgrel=1
 pkgdesc="Select a screen region, get its text in the clipboard"
 arch=('any')

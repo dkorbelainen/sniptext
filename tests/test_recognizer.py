@@ -8,6 +8,7 @@ from sniptext.recognizer import (
     HEIGHT,
     cut_lines,
     decode,
+    drop_columns,
     normalize_line,
     settle_script,
 )
@@ -125,3 +126,29 @@ def test_alphabet_has_no_duplicates():
 )
 def test_lookalike_letters_take_the_alphabet_of_the_word(read, expected):
     assert settle_script(read) == expected
+
+
+def table(level=200, right_cell=255):
+    """One row of a bordered table; the second cell has its own background."""
+    page = bars(60, 400, [(22, 36)])
+    page[:, 200:][page[:, 200:] == 255] = right_cell
+    page[8] = page[50] = level
+    page[:, 198:200] = level
+    return page
+
+
+def test_column_rules_are_painted_over():
+    for page in (table(), table(level=240), table(right_cell=235)):
+        painted = drop_columns(page)
+        assert set(np.unique(painted[9:50, 198:200])) <= {255, 235}
+        ((_, top, _, bottom),) = cut_lines(painted)
+        assert top >= 18 and bottom <= 40
+
+
+def test_letters_are_not_column_rules():
+    # A capture cut exactly to a line of capitals: "I" runs from edge to edge.
+    page = np.full((20, 120), 255, dtype=np.uint8)
+    page[:, 10:13] = page[:, 40:44] = page[:, 70:73] = 0
+    for k in range(20):
+        page[k, 44 + k : 47 + k] = 0
+    assert (drop_columns(page) == page).all()

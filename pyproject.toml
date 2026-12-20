@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sniptext"
-version = "0.6.0"
+version = "0.6.1"
 description = "Select a screen region, get its text in the clipboard"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -55,10 +55,11 @@ Issues = "https://github.com/dkorbelainen/sniptext/issues"
 sniptext = "sniptext.__main__:main"
 
 [tool.setuptools]
-packages = ["sniptext"]
+packages = ["sniptext", "sniptext.data"]
 
 [tool.setuptools.package-data]
-sniptext = ["py.typed", "man/sniptext.1", "data/*.json", "data/*.onnx"]
+sniptext = ["py.typed", "man/sniptext.1"]
+"sniptext.data" = ["*.json", "*.onnx"]
 
 # Man page is shipped as package data instead of using the deprecated
 # [tool.setuptools.data-files] / data_files mechanism.

@@ -1,0 +1,1 @@
+- Tables with borders are read better: column lines no longer turn into "|".
