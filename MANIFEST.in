@@ -4,6 +4,6 @@ include requirements.txt
 include sniptext.desktop
 include man/sniptext.1
 recursive-include sniptext *.py
-recursive-include sniptext/data *.json
+recursive-include sniptext/data *.json *.onnx
 global-exclude __pycache__
 global-exclude *.py[co]

@@ -5,8 +5,9 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from sniptext.config import Config
-from sniptext.ocr import OCREngine, OCRError
+from sniptext.ocr import MODEL, OCREngine, OCRError
 from sniptext.pipelines import LARGE_IMAGE, MAX_ROUTED_PIXELS, Pipeline
+from sniptext.recognizer import LineReader
 
 FIRST = Pipeline("first", ("light",), "6")
 OTHER = Pipeline("other", ("light", "up2"), "6")
@@ -34,7 +35,7 @@ def make(monkeypatch):
     monkeypatch.setattr("pytesseract.get_tesseract_version", lambda: "5.0")
 
     def build(texts, router=None, **config):
-        engine = OCREngine(Config(**config))
+        engine = OCREngine(Config(engine="tesseract", **config))
         engine.router = router or FakeRouter()
         passes = []
 
@@ -58,7 +59,7 @@ def white(size=(200, 60)):
 class TestPrepareImage:
     def engine(self, monkeypatch, **config):
         monkeypatch.setattr("pytesseract.get_tesseract_version", lambda: "5.0")
-        return OCREngine(Config(**config))
+        return OCREngine(Config(engine="tesseract", **config))
 
     def test_numpy_arrays(self, monkeypatch):
         engine = self.engine(monkeypatch)
@@ -192,7 +193,7 @@ class TestLanguages:
     def engine(self, monkeypatch, language, installed):
         monkeypatch.setattr("pytesseract.get_tesseract_version", lambda: "5.0")
         monkeypatch.setattr("pytesseract.get_languages", installed)
-        return OCREngine(Config(ocr_language=language))
+        return OCREngine(Config(engine="tesseract", ocr_language=language))
 
     def test_a_missing_language_pack_is_reported(self, monkeypatch):
         # Tesseract itself drops the missing language and reads garbage with the rest.
@@ -217,7 +218,7 @@ class TestFailures:
 
         monkeypatch.setattr("pytesseract.get_tesseract_version", missing)
         with pytest.raises(OCRError, match="Tesseract is not available"):
-            OCREngine(Config())
+            OCREngine(Config(engine="tesseract"))
 
     def test_default_pipeline_failure_is_reported_not_swallowed(self, make):
         error = RuntimeError("Failed loading language 'ell'")
@@ -243,7 +244,7 @@ def test_shipped_router_with_a_real_config(monkeypatch):
     monkeypatch.setattr(
         "sniptext.ocr.recognize", lambda p, image, lang: (passes.append(p.name), ("x", [[0.9]]))[1]
     )
-    engine = OCREngine(Config(ocr_language="eng+rus"))
+    engine = OCREngine(Config(engine="tesseract", ocr_language="eng+rus"))
     assert engine.recognize(white((400, 120))) == "x"
     assert 1 <= len(passes) <= 2
     assert passes[0] in {action.name for action in engine.router.actions}
@@ -254,4 +255,83 @@ def test_real_tesseract_reads_rendered_text():
     image = Image.new("RGB", (520, 90), "white")
     font = ImageFont.load_default(size=40)
     ImageDraw.Draw(image).text((20, 20), "Hello world 2026", fill="black", font=font)
-    assert OCREngine(Config()).recognize(image) == "Hello world 2026"
+    assert OCREngine(Config(engine="tesseract")).recognize(image) == "Hello world 2026"
+
+
+class FakeReader:
+    def __init__(self, text, certainty):
+        self.answer = text, certainty
+
+    def read(self, image):
+        return self.answer
+
+
+class TestModel:
+    @pytest.fixture
+    def build(self, monkeypatch):
+        """An engine whose model and Tesseract answer as given, and the Tesseract passes."""
+
+        def make(reader, tesseract=("t", 0.9), language="eng"):
+            passes = []
+
+            def load(path):
+                if isinstance(reader, Exception):
+                    raise reader
+                return reader
+
+            def fake(pipeline, image, lang):
+                passes.append(pipeline.name)
+                return tesseract[0], [[tesseract[1]]]
+
+            monkeypatch.setattr("pytesseract.get_tesseract_version", lambda: "5.0")
+            monkeypatch.setattr("sniptext.ocr.LineReader", load)
+            monkeypatch.setattr("sniptext.ocr.recognize", fake)
+            return OCREngine(Config(ocr_language=language)), passes
+
+        return make
+
+    def test_a_certain_reading_does_not_run_tesseract(self, build):
+        engine, passes = build(FakeReader("model", 0.99))
+        assert engine.recognize(white()) == "model"
+        assert passes == []
+
+    def test_an_uncertain_reading_goes_to_tesseract(self, build):
+        engine, passes = build(FakeReader("model", 0.8))
+        assert engine.recognize(white()) == "t"
+        assert len(passes) == 1
+
+    def test_tesseract_set_to_another_language_does_not_win(self, build):
+        engine, _ = build(FakeReader("model", 0.8), tesseract=("garbage", 0.5))
+        assert engine.recognize(white()) == "model"
+
+    def test_tesseract_is_optional(self, build, monkeypatch):
+        engine, _ = build(FakeReader("model", 0.8))
+
+        def missing():
+            raise FileNotFoundError("tesseract is not installed")
+
+        monkeypatch.setattr("pytesseract.get_tesseract_version", missing)
+        assert engine.recognize(white()) == "model"
+
+    def test_a_model_that_does_not_load_leaves_tesseract(self, build):
+        engine, passes = build(ImportError("no onnxruntime"))
+        assert engine.recognize(white()) == "t"
+        assert passes
+
+    def test_other_languages_go_to_tesseract_alone(self, build, monkeypatch):
+        monkeypatch.setattr("pytesseract.get_languages", lambda config="": ["eng", "ell"])
+        engine, passes = build(FakeReader("model", 0.99), language="eng+ell")
+        assert engine.recognize(white()) == "t"
+        assert passes
+
+
+def test_the_bundled_model_reads_rendered_text():
+    pytest.importorskip("onnxruntime")
+    image = Image.new("RGB", (520, 160), "white")
+    font = ImageFont.load_default(size=40)
+    draw = ImageDraw.Draw(image)
+    draw.text((20, 20), "Hello world 2026", fill="black", font=font)
+    draw.text((20, 90), "a = b[0] + c", fill="black", font=font)
+    text, certainty = LineReader(MODEL).read(image)
+    assert text == "Hello world 2026\na = b[0] + c"
+    assert certainty > 0.95
