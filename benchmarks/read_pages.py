@@ -2,8 +2,10 @@
 
     read_pages.py tesseract model.onnx            # the dev sites
     read_pages.py tesseract model.onnx --split real_web
+    read_pages.py tesseract model.onnx+tesseract  # Tesseract where the model is not certain
 
-The "pages" split holds the test sites. Read it once, when nothing is left to tune.
+The "pages" and "languages" splits hold the test sites. Read them once, when nothing is
+left to tune.
 """
 
 from __future__ import annotations
@@ -24,24 +26,40 @@ from benchmarks.evaluate import paired
 from benchmarks.metrics import cer, normalize_text
 
 _DATA = Path(__file__).resolve().parent / "data"
-LANGUAGE = "eng+rus"
+SPLITS = ("pages_dev", "real_web", "languages_dev", "pages", "languages")
+# The Tesseract model of each language, as its user would set it.
+LANGUAGES = {
+    "de": "deu", "fr": "fra", "es": "spa", "it": "ita", "pt": "por", "pl": "pol", "cs": "ces",
+    "tr": "tur", "uk": "ukr+eng", "be": "bel+eng", "bg": "bul+eng", "sr": "srp_latn+srp",
+    "kk": "kaz+eng",
+}  # fmt: skip
 
 
 def load(split: str) -> list[dict]:
-    source = "realweb" if split == "real_web" else "pages"
+    source = {"real_web": "realweb"}.get(split, split.split("_")[0])
     samples = json.loads((_DATA / source / "manifest.json").read_text(encoding="utf-8"))
     return [sample for sample in samples if sample["split"] == split]
 
 
 def reader(name: str):
-    """A function from an image to its text."""
+    """A function from an image and its language to the text."""
+    from sniptext.pipelines import DEFAULT, recognize
+
+    def tesseract(image: Image.Image, lang: str) -> str:
+        return recognize(DEFAULT, image, LANGUAGES.get(lang, "eng+rus"))[0]
+
     if name == "tesseract":
-        from sniptext.pipelines import DEFAULT, recognize
+        return tesseract
+    from sniptext.recognizer import CONFIDENT, LineReader
 
-        return lambda image: recognize(DEFAULT, image, LANGUAGE)[0]
-    from sniptext.recognizer import LineReader
+    path, _, fallback = name.partition("+")
+    model = LineReader(path)
 
-    return LineReader(name).read
+    def read(image: Image.Image, lang: str) -> str:
+        text, certainty = model.read(image)
+        return tesseract(image, lang) if fallback and certainty < CONFIDENT else text
+
+    return read
 
 
 def errors(texts: list[str], samples: list[dict]) -> np.ndarray:
@@ -53,7 +71,7 @@ def errors(texts: list[str], samples: list[dict]) -> np.ndarray:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("readers", nargs="+", help="tesseract or the path of an ONNX model")
-    parser.add_argument("--split", default="pages_dev", choices=("pages_dev", "real_web", "pages"))
+    parser.add_argument("--split", default="pages_dev", choices=SPLITS)
     args = parser.parse_args()
     logger.remove()
     samples = load(args.split)
@@ -66,7 +84,7 @@ def main() -> None:
             with Image.open(sample["path"]) as opened:
                 image = opened.convert("RGB")
             start = time.perf_counter()
-            texts.append(read(image))
+            texts.append(read(image, sample["lang"]))
             seconds.append(time.perf_counter() - start)
         error = errors(texts, samples)
         wrong = (error > 0).astype(float)
