@@ -61,6 +61,18 @@ class TestDetectCaptureTools:
         )
         assert cap.capture_method == "grimshot"
 
+    @pytest.mark.parametrize(
+        "desktop,tool",
+        [("ubuntu:GNOME", "gnome-screenshot"), ("KDE", "spectacle"), ("Hyprland", "slurp_grim")],
+    )
+    def test_each_desktop_uses_the_tool_it_supports(self, desktop, tool):
+        names = ("slurp", "grim", "gnome-screenshot", "spectacle")
+        cap = _make_capture(
+            {name: f"/usr/bin/{name}" for name in names},
+            env={"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": desktop},
+        )
+        assert cap.capture_method == tool
+
     def test_wayland_raises_when_no_tool(self):
         with pytest.raises(RuntimeError, match="Wayland screenshot"):
             _make_capture({}, config=Config(display_server="wayland"))
@@ -152,6 +164,16 @@ class TestCaptureToFile:
         )
         with patch("sniptext.capture.subprocess.run", return_value=self._run_ok()):
             assert cap._capture_to_file(tmp_path / "out.png") is True
+
+    @pytest.mark.parametrize("method", ["gnome-screenshot", "spectacle"])
+    def test_desktop_tools_write_to_the_given_file(self, method, tmp_path):
+        cap = _make_capture({"maim": "/usr/bin/maim"}, config=Config(display_server="x11"))
+        cap.capture_method = method
+        result = MagicMock(returncode=0)
+        with patch("sniptext.capture.subprocess.run", return_value=result) as run:
+            assert cap._capture_to_file(tmp_path / "out.png")
+        command = run.call_args[0][0]
+        assert command[0] == method and str(tmp_path / "out.png") in command[-1]
 
     def test_slurp_grim_success(self, tmp_path):
         cap = _make_capture(

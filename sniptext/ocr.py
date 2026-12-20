@@ -1,6 +1,9 @@
-"""OCR engine: Tesseract behind a per-image choice of preprocessing pipeline."""
+"""OCR engine: the bundled line recogniser, with Tesseract behind it."""
 
 from __future__ import annotations
+
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 from loguru import logger
@@ -8,8 +11,17 @@ from PIL import Image, ImageStat
 
 from .analyzer import ImageAnalyzer
 from .config import Config
-from .pipelines import LARGE_IMAGE, MAX_ROUTED_PIXELS, Pipeline, recognize
+from .pipelines import DEFAULT, LARGE_IMAGE, MAX_ROUTED_PIXELS, Pipeline, recognize
+from .recognizer import CONFIDENT, LineReader
 from .router import Router
+
+MODEL = Path(__file__).parent / "data" / "recognizer.onnx"
+# Tesseract codes of the languages the bundled model was trained on.
+MODEL_LANGUAGES = frozenset(
+    "eng rus deu fra spa ita por pol ces tur ukr bel bul srp srp_latn kaz".split()
+)
+# Tesseract set to another language than the text reads garbage, at a word confidence below this.
+_TRUSTED = 0.7
 
 
 class OCRError(RuntimeError):
@@ -17,12 +29,26 @@ class OCRError(RuntimeError):
 
 
 class OCREngine:
-    """Recognises text with the pipeline the router picks for each image."""
+    """Reads with the bundled model and asks Tesseract where the model is not certain.
+
+    Languages the model does not know, and `engine: tesseract`, go to Tesseract alone,
+    with the pipeline the router picks for each image.
+    """
 
     def __init__(self, config: Config):
         self.config = config
         self.router = Router(time_weight=config.router_time_weight)
         self._analyzer = ImageAnalyzer()
+        self._loading: Future[LineReader] | None = None
+        if config.engine == "auto" and MODEL_LANGUAGES.issuperset(config.ocr_language.split("+")):
+            # Loads while the user selects the region.
+            pool = ThreadPoolExecutor(1)
+            self._loading = pool.submit(LineReader, MODEL)
+            pool.shutdown(wait=False)
+        else:
+            self._check_tesseract()
+
+    def _check_tesseract(self) -> None:
         try:
             import pytesseract
 
@@ -33,7 +59,7 @@ class OCREngine:
                 "sudo pacman -S tesseract tesseract-data-eng"
             ) from e
         self._check_languages()
-        logger.info(f"OCR language: {config.ocr_language}")
+        logger.info(f"OCR language: {self.config.ocr_language}")
 
     def _check_languages(self) -> None:
         """Tesseract drops a language whose data is missing and reads on without it; say so."""
@@ -52,18 +78,47 @@ class OCREngine:
             )
 
     def recognize(self, image: "np.ndarray | Image.Image") -> str:
-        """Recognise the text in an image. Raises OCRError when Tesseract cannot run."""
+        """Recognise the text in an image. Raises OCRError when nothing can read it."""
         if isinstance(image, np.ndarray) and image.size == 0:
             return ""
         prepared = self._prepare_image(image)
         if prepared.width == 0 or prepared.height == 0:
             return ""
-        text, pipeline = self._route(prepared)
+        reader = self._reader()
+        text, pipeline = self._read(reader, prepared) if reader else self._route(prepared)
         if not text:
             logger.debug("No text recognized")
             return ""
         logger.info(f"Recognized text: {len(text)} characters (pipeline: {pipeline})")
         return text
+
+    def _reader(self) -> LineReader | None:
+        if self._loading is None:
+            return None
+        try:
+            return self._loading.result()
+        except Exception as e:
+            logger.warning(f"The bundled model could not be loaded ({e}); using Tesseract")
+            self._loading = None
+            self._check_tesseract()
+            return None
+
+    def _read(self, reader: LineReader, image: Image.Image) -> tuple[str, str]:
+        """Text and what read it: the model, or Tesseract where it does better."""
+        text, certainty = reader.read(image)
+        if certainty >= CONFIDENT:
+            return text, "model"
+        large = image.width * image.height > MAX_ROUTED_PIXELS
+        try:
+            self._check_tesseract()
+            other, confidences = self._run_fixed(LARGE_IMAGE if large else DEFAULT, image)
+        except OCRError as e:
+            logger.debug(f"No second reading: {e}")
+            return text, "model"
+        words = [confidence for line in confidences for confidence in line]
+        if words and sum(words) / len(words) >= _TRUSTED:
+            return other, "tesseract"
+        return text, "model"
 
     def _run_fixed(self, pipeline: Pipeline, image: Image.Image) -> tuple[str, list[list[float]]]:
         """A pass with nothing to fall back on: its failure is the capture's failure."""

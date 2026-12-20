@@ -1,7 +1,7 @@
 .\" Man page for sniptext
 .TH SNIPTEXT 1 "2026" "sniptext" "User Commands"
 .SH NAME
-sniptext \- screen-capture OCR with per-image Tesseract preprocessing
+sniptext \- select a screen region, get its text in the clipboard
 .SH SYNOPSIS
 .B sniptext
 [\fB\-h\fR] [\fB\-\-version\fR] [\fB\-c\fR \fICONFIG\fR] [\fB\-v\fR]
@@ -11,19 +11,16 @@ sniptext \- screen-capture OCR with per-image Tesseract preprocessing
 [\fB\-\-list\-profiles\fR]
 .SH DESCRIPTION
 .B sniptext
-lets you select a screen region, recognises its text with Tesseract and
+lets you select a screen region, recognises its text and
 copies the text to the clipboard.  Run without arguments it captures once
 and exits.  Bind \fBsniptext \-\-capture\-now\fR to a key in your compositor.
 .PP
-Every image is first read with the default preprocessing pipeline.  From
-image statistics and the confidences of that pass a small model predicts
-the character error rate of each shipped pipeline, and a second pipeline
-runs only when it is predicted to do better for its time.  If it returns
-no text, the first result is kept.  Images above 2 megapixels always run
-the preprocessing of version 0.4.
+A bundled model reads text in 15 languages with Latin and Cyrillic
+alphabets.  Where it is not certain, Tesseract reads the image too, if it is
+installed.  Languages the model does not know are read by Tesseract alone.
 .PP
 After a screen capture a desktop notification shows the start of the text,
-or the reason when Tesseract could not run.
+or the reason of a failure.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help
@@ -81,12 +78,16 @@ The configuration file is a YAML document located at
 \fI~/.config/sniptext/config.yaml\fR by default.  It is created on first
 run.  Keys of removed features are ignored with a warning.
 .TP
+.B engine
+\fIauto\fR reads with the bundled model, \fItesseract\fR with Tesseract
+alone.  Default: \fIauto\fR.
+.TP
 .B ocr_language
 Tesseract language code(s).  For multiple languages use \fB+\fR as
 separator, e.g. \fIeng+rus\fR.  Default: \fIeng\fR.
 .TP
 .B routing
-Choose the preprocessing pipeline per image.  With \fIfalse\fR the default
+With Tesseract alone, choose its preprocessing per image.  With \fIfalse\fR the default
 pipeline always runs.  Default: \fItrue\fR.
 .TP
 .B router_time_weight

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sniptext"
-version = "0.5.0"
-description = "Screen capture OCR for Linux with per-image Tesseract preprocessing"
+version = "0.6.0"
+description = "Select a screen region, get its text in the clipboard"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
@@ -32,6 +32,7 @@ dependencies = [
     "pyyaml>=6.0",
     "loguru>=0.7.0",
     "pytesseract>=0.3.10",
+    "onnxruntime>=1.16",
 ]
 
 [project.optional-dependencies]
@@ -57,7 +58,7 @@ sniptext = "sniptext.__main__:main"
 packages = ["sniptext"]
 
 [tool.setuptools.package-data]
-sniptext = ["py.typed", "man/sniptext.1", "data/*.json"]
+sniptext = ["py.typed", "man/sniptext.1", "data/*.json", "data/*.onnx"]
 
 # Man page is shipped as package data instead of using the deprecated
 # [tool.setuptools.data-files] / data_files mechanism.

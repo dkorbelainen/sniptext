@@ -54,6 +54,7 @@ htmlcov/
 
 # Models and data
 *.onnx
+!sniptext/data/recognizer.onnx
 *.pdmodel
 *.pdiparams
 models/

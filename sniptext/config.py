@@ -10,6 +10,7 @@ from loguru import logger
 
 CONFIG_FIELD_COMMENTS: dict[str, str] = {
     "display_server": "Display server: auto, wayland, or x11",
+    "engine": "auto (bundled model, then Tesseract) or tesseract",
     "ocr_language": "Tesseract language code(s), e.g. eng, rus, eng+rus",
     "routing": "Choose the Tesseract preprocessing per image (false = one fixed pipeline)",
     "router_time_weight": "Error-per-second trade-off for that choice "
@@ -29,6 +30,7 @@ class Config:
     display_server: str = "auto"  # auto, wayland, x11
 
     # OCR configuration
+    engine: str = "auto"  # auto, tesseract
     ocr_language: str = "eng"  # Language code (eng, rus, eng+rus, etc.)
     routing: bool = True  # Choose the Tesseract pipeline per image
     router_time_weight: Optional[float] = None  # None: the default shipped with the router model
@@ -56,6 +58,12 @@ class Config:
                 "such as eng+rus. Using eng."
             )
             self.ocr_language = "eng"
+
+        if self.engine not in ("auto", "tesseract"):
+            logger.warning(
+                f"Invalid engine={self.engine!r}; must be auto or tesseract. Using auto."
+            )
+            self.engine = "auto"
 
         valid_display = {"auto", "wayland", "x11"}
         if not isinstance(self.display_server, str) or self.display_server not in valid_display:
