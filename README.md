@@ -2,16 +2,32 @@
 
 [![CI](https://github.com/dkorbelainen/sniptext/actions/workflows/ci.yml/badge.svg)](https://github.com/dkorbelainen/sniptext/actions/workflows/ci.yml)
 
-Select a screen region; Tesseract reads it and the text lands in the clipboard.
+Select a screen region, get its text in the clipboard. Works offline on the CPU.
 
 ## Install
 
+Arch Linux:
+
 ```bash
-yay -S sniptext        # Arch Linux
-pip install .          # from source
+yay -S sniptext
 ```
 
-Needs Tesseract, plus `slurp`, `grim` and `wl-clipboard` on Wayland or `maim` and `xclip` on X11. Bind a key to `sniptext --capture-now`: [KEYBINDINGS.md](KEYBINDINGS.md).
+Any other Linux, with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
+```bash
+uv tool install --python 3.13 git+https://github.com/dkorbelainen/sniptext
+```
+
+The recognition model is included. Install the capture and clipboard tools of your desktop:
+
+| Desktop | Packages |
+|---|---|
+| Hyprland, Sway and other wlroots compositors | `slurp grim wl-clipboard` |
+| GNOME on Wayland | `gnome-screenshot wl-clipboard` |
+| KDE on Wayland | `spectacle wl-clipboard` |
+| X11 | `maim xclip` |
+
+Then bind a key to `sniptext --capture-now`: [KEYBINDINGS.md](KEYBINDINGS.md).
 
 ## Usage
 
@@ -31,9 +47,9 @@ Exit codes: 0 on success or when no text was found, 1 when the capture, the OCR 
 
 ## How it works
 
-Every capture is read with a default preprocessing pipeline. From 12 image statistics and the word confidences of that pass, a gradient-boosting model predicts the character error rate of a second pipeline, which runs only when it is expected to pay for its time. The two pipelines were selected from 13 candidates. The model is fitted with scikit-learn and ships as a JSON file evaluated with numpy.
+The capture is cut into text lines, and a small neural network (CNN, BiLSTM, CTC; 8.4 MB, ONNX) reads each of them. It knows 15 languages with Latin and Cyrillic alphabets. Where it is not certain, Tesseract reads the capture too, if it is installed.
 
-Benchmark: [docs/benchmark.md](docs/benchmark.md).
+On 160 regions of live English and Russian web pages from sites not used in development, 77.5% are read without a single error, against 61.9% for Tesseract. Details: [docs/recognizer.md](docs/recognizer.md).
 
 ## Configuration
 
@@ -41,15 +57,14 @@ Benchmark: [docs/benchmark.md](docs/benchmark.md).
 
 | Key | Default | Meaning |
 |---|---|---|
+| `engine` | `auto` | `auto` reads with the bundled model, `tesseract` with Tesseract alone |
 | `ocr_language` | `eng` | Tesseract language codes, joined with `+` |
-| `routing` | `true` | Choose the pipeline per image; `false` runs only the default one |
-| `router_time_weight` | blank | Higher runs the second pipeline less often; blank uses the benchmarked value, `0` ignores time |
+| `routing` | `true` | With Tesseract alone: choose its preprocessing per image |
+| `router_time_weight` | blank | With Tesseract alone: higher runs a second pass less often; blank uses the benchmarked value, `0` ignores time |
 | `max_image_size` | `4096` | Larger images are reduced to this side before OCR |
 | `notification_enabled` | `true` | Desktop notification after a capture |
 | `history_enabled` | `true` | Keep captured texts for `--history` |
 | `history_size` | `50` | Number of texts kept |
 | `display_server` | `auto` | `auto`, `wayland` or `x11` |
 
-Images above 2 megapixels always run the preprocessing of version 0.4.
-
-Other languages: [LANGUAGES.md](LANGUAGES.md). The router was fitted and measured with `eng+rus`.
+Languages and Tesseract: [LANGUAGES.md](LANGUAGES.md).
